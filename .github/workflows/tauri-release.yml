@@ -1,0 +1,346 @@
+name: CI/CD — Build & Release Windows + Android Installers
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cicd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Quality Check (TypeScript & Vite Build)
+    runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, '[skip ci]') && github.actor != 'github-actions[bot]'"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build production web bundle
+        env:
+          VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL || secrets.VITE_BACKEND_URL || '' }}
+        run: npm run build
+
+  deploy-firebase:
+    name: Deploy Firestore Rules
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy Firestore rules (if FIREBASE_SERVICE_ACCOUNT is set)
+        env:
+          FIREBASE_SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          if [ -z "$FIREBASE_SA_JSON" ]; then
+            echo "FIREBASE_SERVICE_ACCOUNT secret not set; skipping automatic Firestore rules deploy."
+            exit 0
+          fi
+          SA_FILE="$(mktemp)"
+          printf '%s' "$FIREBASE_SA_JSON" > "$SA_FILE"
+          export GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE"
+          npx --yes firebase-tools deploy --only firestore:rules --project gen-lang-client-0111060479
+          rm -f "$SA_FILE"
+
+  version:
+    name: Auto-Determine Version & Create Release
+    needs: ci
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+      tag: ${{ steps.bump.outputs.tag }}
+      bump: ${{ steps.bump.outputs.bump }}
+      reason: ${{ steps.bump.outputs.reason }}
+      pushed_tag: ${{ steps.push.outputs.pushed_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Calculate & apply automatic semantic version
+        id: bump
+        run: node scripts/auto-version.mjs
+
+      - name: Save bumped manifests artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: version-manifests
+          path: |
+            package.json
+            src-tauri/tauri.conf.json
+            src-tauri/Cargo.toml
+            release-notes.md
+          retention-days: 1
+
+      - name: Commit bumped version, tag, and create GitHub Release
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${{ steps.bump.outputs.tag }} [skip ci]"
+          fi
+          git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
+
+          if git push origin "HEAD:${{ github.ref_name }}" --tags; then
+            echo "pushed_tag=true" >> "$GITHUB_OUTPUT"
+            gh release create "${{ steps.bump.outputs.tag }}" \
+              --title "روان‌سنج صنعتی ${{ steps.bump.outputs.tag }}" \
+              --notes-file release-notes.md || true
+          else
+            echo "::warning::Push to branch failed (check branch protection or workflow permissions). Building artifacts with version ${{ steps.bump.outputs.version }} anyway."
+            echo "pushed_tag=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-tauri:
+    name: Build Windows Installer
+    needs: version
+    if: github.event_name != 'pull_request' && needs.version.outputs.tag != ''
+    runs-on: windows-latest
+    steps:
+      - name: Checkout tagged release
+        if: needs.version.outputs.pushed_tag == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - name: Checkout commit (fallback if tag push was blocked)
+        if: needs.version.outputs.pushed_tag != 'true'
+        uses: actions/checkout@v4
+
+      - name: Apply bumped version manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: version-manifests
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Build Tauri v2 Windows desktop installer & attach to Release
+        if: needs.version.outputs.pushed_tag == 'true'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL || secrets.VITE_BACKEND_URL || '' }}
+        with:
+          tagName: ${{ needs.version.outputs.tag }}
+          releaseName: 'روان‌سنج صنعتی ${{ needs.version.outputs.tag }}'
+          releaseDraft: false
+          prerelease: false
+          tauriScript: npx tauri
+
+      - name: Build Tauri v2 Windows bundle (fallback without GitHub Release upload)
+        if: needs.version.outputs.pushed_tag != 'true'
+        env:
+          VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL || secrets.VITE_BACKEND_URL || '' }}
+        run: npm run tauri -- build
+
+      - name: Upload Windows installer artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ravansanj-sanati-windows-${{ needs.version.outputs.tag }}
+          path: |
+            src-tauri/target/release/bundle/**/*.exe
+            src-tauri/target/release/bundle/**/*.msi
+          if-no-files-found: warn
+
+  build-android:
+    name: Build Android Installer (APK / AAB)
+    needs: version
+    if: github.event_name != 'pull_request' && needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tagged release
+        if: needs.version.outputs.pushed_tag == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - name: Checkout commit (fallback if tag push was blocked)
+        if: needs.version.outputs.pushed_tag != 'true'
+        uses: actions/checkout@v4
+
+      - name: Apply bumped version manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: version-manifests
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17 (JDK)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK, Build-Tools & NDK
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          CMDLINE_BIN="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 2 -type d -name bin 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$CMDLINE_BIN" ]; then
+            echo "Downloading Android cmdline-tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline-tools.zip
+            unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-unpack
+            mv /tmp/cmdline-unpack/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-unpack
+            CMDLINE_BIN="$SDK_ROOT/cmdline-tools/latest/bin"
+          fi
+          export PATH="$CMDLINE_BIN:$SDK_ROOT/platform-tools:$PATH"
+          yes | "$CMDLINE_BIN/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
+          "$CMDLINE_BIN/sdkmanager" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+          NDK_DIR="$(ls -d "$SDK_ROOT/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$CMDLINE_BIN" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Setup Rust stable toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Initialize Tauri v2 Android project (if missing)
+        env:
+          CI: true
+        run: |
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npm run tauri -- android init --ci --skip-targets-install
+          fi
+
+      - name: Build Tauri v2 Android APK & AAB
+        env:
+          CI: true
+          VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL || secrets.VITE_BACKEND_URL || '' }}
+        run: npm run tauri -- android build --apk --aab --ci
+
+      - name: Sign & package installable Android APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p android-dist
+          KEYSTORE_FILE="/tmp/release-keystore.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            ALIAS="${KEY_ALIAS:-ravansanj}"
+            PASS="${KEYSTORE_PASS:-ravansanj123}"
+            KPASS="${KEY_PASS:-$PASS}"
+          else
+            ALIAS="ravansanj"
+            PASS="ravansanj123"
+            KPASS="$PASS"
+            keytool -genkey -v -keystore "$KEYSTORE_FILE" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$KPASS" \
+              -dname "CN=Ravansanj Sanati, OU=Assessment, O=Workplace Psychometrics, L=Tehran, C=IR"
+          fi
+
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
+          ZIPALIGN="${ANDROID_SDK_ROOT}/build-tools/35.0.0/zipalign"
+          VER="${{ needs.version.outputs.version }}"
+
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*universal*.apk" | head -n 1 || true)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -n 1 || true)
+          fi
+          if [ -n "$UNSIGNED_APK" ]; then
+            if [[ "$UNSIGNED_APK" == *unsigned* ]]; then
+              "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" /tmp/aligned.apk
+              "$APKSIGNER" sign --ks "$KEYSTORE_FILE" --ks-key-alias "$ALIAS" \
+                --ks-pass "pass:$PASS" --key-pass "pass:$KPASS" \
+                --out "android-dist/ravansanj-sanati-${VER}-android.apk" /tmp/aligned.apk
+            else
+              cp "$UNSIGNED_APK" "android-dist/ravansanj-sanati-${VER}-android.apk"
+            fi
+          fi
+
+          BUILT_AAB=$(find src-tauri/gen/android/app/build/outputs/bundle -type f -name "*.aab" | head -n 1 || true)
+          if [ -n "$BUILT_AAB" ]; then
+            cp "$BUILT_AAB" "android-dist/ravansanj-sanati-${VER}-android.aab"
+          fi
+          rm -f "$KEYSTORE_FILE" /tmp/aligned.apk
+          ls -lh android-dist
+
+      - name: Attach Android APK & AAB to GitHub Release
+        if: needs.version.outputs.pushed_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          if ls android-dist/* >/dev/null 2>&1; then
+            gh release upload "${{ needs.version.outputs.tag }}" android-dist/* --clobber
+          fi
+
+      - name: Upload Android installer artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ravansanj-sanati-android-${{ needs.version.outputs.tag }}
+          path: android-dist/*
+          if-no-files-found: warn
