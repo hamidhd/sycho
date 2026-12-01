@@ -4,179 +4,39 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+  CentralDatabase,
+  cleanStr,
+  makeSafeId,
+  VALID_TEST_IDS,
+  type ActiveSession,
+  type SessionUser,
+  type StoredAuthUser,
+  type StoredPerson,
+} from './server-db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const pkg = JSON.parse(
-  fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8'),
+  fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
 ) as { version: string };
 
 const PORT = Number(process.env.PORT || 3000);
+const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
 const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || '.data');
-const STORE_PATH = path.join(DATA_DIR, 'ravansanj-data.json');
+const DB_PATH = process.env.DB_PATH ? path.resolve(__dirname, process.env.DB_PATH) : undefined;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const MAX_SESSIONS = 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_FAILURES = 10;
 
-interface StoredAuthUser {
-  id: string;
-  username: string;
-  name: string;
-  role: 'admin' | 'evaluator';
-  dept: string;
-  personnelId: string;
-  nationalCode: string;
-  passwordHash: string; // scrypt: salt:hash
-  createdAt: number;
-}
-
-interface StoredWorkspace {
-  id: string;
-  org: string;
-  examiner: string;
-  ownerId: string;
-  ownerEmail: string;
-  allowedEmails: string[];
-}
-
-interface StoredPerson {
-  id: string;
-  workspaceId: string;
-  ownerId: string;
-  allowedEmails: string[];
-  name: string;
-  code: string;
-  kind: 'candidate' | 'employee';
-  dept: string;
-  job: string;
-  age: string;
-  consent: boolean;
-  created: number;
-  createdByUid: string;
-  createdByEmail: string;
-}
-
-interface StoredResult {
-  id: string;
-  workspaceId: string;
-  personId: string;
-  ownerId: string;
-  allowedEmails: string[];
-  testId: string;
-  date: number;
-  computerLabel: string;
-  recordedByUid: string;
-  recordedByEmail: string;
-  examiner: string;
-  answers?: number[];
-  taskMetrics?: Record<string, unknown>;
-  dims: unknown[];
-  flags: unknown[];
-}
-
-interface ServerStore {
-  users: StoredAuthUser[];
-  workspaces: StoredWorkspace[];
-  people: StoredPerson[];
-  results: StoredResult[];
-}
-
-interface SessionUser {
-  id: string;
-  personnelId: string;
-  name: string;
-  nationalCode: string;
-  mobile: string;
-  dept: string;
-  hireDate: string;
-  role: 'admin' | 'evaluator' | 'employee';
-  username?: string;
-  hasResultAccess: boolean;
-  isEnvAdmin?: boolean;
-}
-
-interface ActiveSession {
-  tokenHash: string;
-  user: SessionUser;
-  expiresAt: number;
-}
-
 interface AuthedRequest extends Request {
   session?: ActiveSession;
 }
 
-const VALID_TEST_IDS = new Set([
-  'riasec',
-  'ipip',
-  'dass',
-  'safety',
-  'integrity',
-  'burnout',
-  'fatigue',
-  'reaction',
-  'stroop',
-  'digits',
-  'trail',
-]);
-
-const sessions = new Map<string, ActiveSession>();
+const db = new CentralDatabase(DATA_DIR, DB_PATH);
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function ensureStoreDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-}
-
-function defaultWorkspace(): StoredWorkspace {
-  return {
-    id: 'ws_internal_default',
-    org: 'سازمان من — واحد ارزیابی و منابع انسانی',
-    examiner: 'واحد ایمنی و بهداشت (HSE) / منابع انسانی',
-    ownerId: 'internal_admin',
-    ownerEmail: 'admin@internal.local',
-    allowedEmails: ['admin@internal.local'],
-  };
-}
-
-function readStore(): ServerStore {
-  ensureStoreDir();
-  try {
-    if (fs.existsSync(STORE_PATH)) {
-      const raw = fs.readFileSync(STORE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<ServerStore>;
-      const workspaces =
-        Array.isArray(parsed.workspaces) && parsed.workspaces.length > 0
-          ? parsed.workspaces
-          : [defaultWorkspace()];
-      return {
-        users: Array.isArray(parsed.users) ? parsed.users : [],
-        workspaces,
-        people: Array.isArray(parsed.people) ? parsed.people : [],
-        results: Array.isArray(parsed.results) ? parsed.results : [],
-      };
-    }
-  } catch {
-    // recreate cleanly if unreadable
-  }
-  const initial: ServerStore = {
-    users: [],
-    workspaces: [defaultWorkspace()],
-    people: [],
-    results: [],
-  };
-  writeStore(initial);
-  return initial;
-}
-
-function writeStore(store: ServerStore) {
-  ensureStoreDir();
-  const tmpPath = `${STORE_PATH}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, STORE_PATH);
-}
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -217,22 +77,9 @@ function getEnvAdminUsername(): string {
   return (process.env.ADMIN_USERNAME || 'admin').trim() || 'admin';
 }
 
-function makeSafeId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
-}
-
-function cleanStr(val: unknown, maxLen: number): string {
-  if (typeof val !== 'string') return '';
-  return val.trim().slice(0, maxLen);
-}
-
-function pruneSessions() {
+function pruneExpired() {
+  db.pruneExpiredSessions();
   const now = Date.now();
-  for (const [key, sess] of sessions.entries()) {
-    if (sess.expiresAt <= now) {
-      sessions.delete(key);
-    }
-  }
   for (const [ip, rec] of loginAttempts.entries()) {
     if (rec.resetAt <= now) {
       loginAttempts.delete(ip);
@@ -240,21 +87,12 @@ function pruneSessions() {
   }
 }
 
-setInterval(pruneSessions, 60_000).unref();
+setInterval(pruneExpired, 60_000).unref();
 
 function issueSession(user: SessionUser): string {
-  pruneSessions();
-  if (sessions.size >= MAX_SESSIONS) {
-    const oldestKey = sessions.keys().next().value;
-    if (oldestKey) sessions.delete(oldestKey);
-  }
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256Hex(token);
-  sessions.set(tokenHash, {
-    tokenHash,
-    user,
-    expiresAt: Date.now() + SESSION_TTL_MS,
-  });
+  db.saveSession(tokenHash, user, Date.now() + SESSION_TTL_MS, MAX_SESSIONS);
   return token;
 }
 
@@ -270,9 +108,8 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     res.status(401).json({ error: 'احراز هویت انجام نشده است.' });
     return;
   }
-  const sess = sessions.get(sha256Hex(token));
-  if (!sess || sess.expiresAt <= Date.now()) {
-    if (sess) sessions.delete(sess.tokenHash);
+  const sess = db.getSession(sha256Hex(token));
+  if (!sess) {
     res.status(401).json({ error: 'نشست کاربری منقضی یا نامعتبر است.' });
     return;
   }
@@ -284,7 +121,9 @@ function requirePrivileged(req: AuthedRequest, res: Response, next: NextFunction
   requireAuth(req, res, () => {
     const user = req.session?.user;
     if (!user || !user.hasResultAccess || (user.role !== 'admin' && user.role !== 'evaluator')) {
-      res.status(403).json({ error: 'دسترسی به اطلاعات محرمانه فقط برای مدیران و ارزیابان مجاز است.' });
+      res.status(403).json({
+        error: 'دسترسی به اطلاعات محرمانه فقط برای مدیران و ارزیابان مجاز است.',
+      });
       return;
     }
     next();
@@ -383,6 +222,20 @@ function employeeMatchesPerson(user: SessionUser, person: StoredPerson): boolean
 }
 
 async function startServer() {
+  // Support CLI backup invocation: `node server.ts --backup [outputPath]`
+  const backupFlagIdx = process.argv.indexOf('--backup');
+  if (backupFlagIdx !== -1) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outArg = process.argv[backupFlagIdx + 1];
+    const destPath = outArg
+      ? path.resolve(outArg)
+      : path.join(DATA_DIR, 'backups', `ravansanj-${stamp}.db`);
+    db.backupTo(destPath);
+    db.close();
+    console.log(`SQLite backup written to: ${destPath}`);
+    return;
+  }
+
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -406,30 +259,31 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    const stats = db.getHealthStats();
     res.json({
       ok: true,
       service: 'ravansanj-sanati-internal-backend',
       version: pkg.version,
       timestamp: Date.now(),
+      ...stats,
     });
   });
 
   app.get('/api/auth/status', (_req: Request, res: Response) => {
-    const store = readStore();
     const envConfigured = Boolean(getEnvAdminPasscode());
-    const hasStoredAdmin = store.users.some((u) => u.role === 'admin');
+    const hasStoredAdmin = db.hasAdminUser();
     res.json({
       ok: true,
       adminClaimed: envConfigured || hasStoredAdmin,
       envAdminConfigured: envConfigured,
       version: pkg.version,
+      database: 'sqlite-wal',
     });
   });
 
   app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
     const envPass = getEnvAdminPasscode();
-    const store = readStore();
-    const hasStoredAdmin = store.users.some((u) => u.role === 'admin');
+    const hasStoredAdmin = db.hasAdminUser();
 
     if (envPass || hasStoredAdmin) {
       res.status(409).json({ error: 'حساب مدیر ارشد قبلاً راه‌اندازی شده است.' });
@@ -462,8 +316,7 @@ async function startServer() {
       createdAt: Date.now(),
     };
 
-    store.users.push(newAdmin);
-    writeStore(store);
+    db.createUser(newAdmin);
 
     const sessionUser: SessionUser = {
       id: newAdmin.id,
@@ -503,7 +356,11 @@ async function startServer() {
     const envUser = getEnvAdminUsername();
 
     // 1. Check configured environment admin override
-    if (envPass && username === envUser && constantTimeStringMatch(password, envPass)) {
+    if (
+      envPass &&
+      username.toLowerCase() === envUser.toLowerCase() &&
+      constantTimeStringMatch(password, envPass)
+    ) {
       clearLoginFailures(ip);
       const sessionUser: SessionUser = {
         id: 'env_admin',
@@ -524,11 +381,7 @@ async function startServer() {
     }
 
     // 2. Check scrypt-hashed stored privileged accounts (admin/evaluator ONLY)
-    const store = readStore();
-    const matched = store.users.find(
-      (u) => (u.role === 'admin' || u.role === 'evaluator') && u.username === username
-    );
-
+    const matched = db.findUserByUsername(username);
     if (!matched || !verifyPassword(password, matched.passwordHash)) {
       recordLoginFailure(ip);
       res.status(401).json({ error: 'نام کاربری یا رمز عبور اشتباه است.' });
@@ -561,29 +414,22 @@ async function startServer() {
       return;
     }
 
-    const store = readStore();
     const envUser = getEnvAdminUsername();
 
     // Block impersonation or password bypass of any privileged account from personnel login
     const conflictsPrivileged =
-      identifier === envUser ||
-      store.users.some(
-        (u) =>
-          u.username === identifier ||
-          (u.personnelId && u.personnelId === identifier) ||
-          (u.nationalCode && u.nationalCode === identifier)
-      );
+      identifier.toLowerCase() === envUser.toLowerCase() ||
+      db.hasPersonnelLoginConflict(identifier);
 
     if (conflictsPrivileged) {
       res.status(403).json({
-        error: 'این شناسه متعلق به حساب مدیریتی یا ارزیاب است؛ لطفاً از بخش مدیران با رمز عبور وارد شوید.',
+        error:
+          'این شناسه متعلق به حساب مدیریتی یا ارزیاب است؛ لطفاً از بخش مدیران با رمز عبور وارد شوید.',
       });
       return;
     }
 
-    const matchedPerson = store.people.find(
-      (p) => p.code && p.code.trim() === identifier
-    );
+    const matchedPerson = db.findAnyPersonByCode(identifier);
 
     const sessionUser: SessionUser = {
       id: `emp_${sha256Hex(identifier).slice(0, 16)}`,
@@ -604,7 +450,7 @@ async function startServer() {
   app.post('/api/auth/logout', (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (token) {
-      sessions.delete(sha256Hex(token));
+      db.deleteSession(sha256Hex(token));
     }
     res.json({ ok: true });
   });
@@ -627,25 +473,24 @@ async function startServer() {
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
 
     if (!currentPassword || newPassword.length < 8 || newPassword.length > 128) {
-      res.status(400).json({ error: 'رمز عبور فعلی و رمز جدید (حداقل ۸ کاراکتر) را وارد کنید.' });
+      res
+        .status(400)
+        .json({ error: 'رمز عبور فعلی و رمز جدید (حداقل ۸ کاراکتر) را وارد کنید.' });
       return;
     }
 
-    const store = readStore();
-    const idx = store.users.findIndex((u) => u.id === user.id);
-    if (idx === -1 || !verifyPassword(currentPassword, store.users[idx].passwordHash)) {
+    const existing = db.findUserById(user.id);
+    if (!existing || !verifyPassword(currentPassword, existing.passwordHash)) {
       res.status(401).json({ error: 'رمز عبور فعلی نادرست است.' });
       return;
     }
 
-    store.users[idx].passwordHash = hashPassword(newPassword);
-    writeStore(store);
+    db.updateUserPassword(user.id, hashPassword(newPassword));
     res.json({ ok: true });
   });
 
   app.get('/api/auth/users', requireAdminOnly, (_req: AuthedRequest, res: Response) => {
-    const store = readStore();
-    const safeUsers = store.users.map((u) => ({
+    const safeUsers = db.getAllUsers().map((u) => ({
       id: u.id,
       username: u.username,
       name: u.name,
@@ -673,10 +518,9 @@ async function startServer() {
       return;
     }
 
-    const store = readStore();
     if (
-      username === getEnvAdminUsername() ||
-      store.users.some((u) => u.username.toLowerCase() === username.toLowerCase())
+      username.toLowerCase() === getEnvAdminUsername().toLowerCase() ||
+      db.findUserByUsername(username)
     ) {
       res.status(409).json({ error: 'این نام کاربری قبلاً ثبت شده است.' });
       return;
@@ -693,8 +537,7 @@ async function startServer() {
       passwordHash: hashPassword(password),
       createdAt: Date.now(),
     };
-    store.users.push(created);
-    writeStore(store);
+    db.createUser(created);
     res.status(201).json({
       user: {
         id: created.id,
@@ -713,36 +556,25 @@ async function startServer() {
       res.status(400).json({ error: 'امکان حذف حساب کاربری فعال خودتان وجود ندارد.' });
       return;
     }
-    const store = readStore();
-    const target = store.users.find((u) => u.id === targetId);
+    const target = db.findUserById(targetId);
     if (!target) {
       res.status(404).json({ error: 'کاربر یافت نشد.' });
       return;
     }
     if (target.role === 'admin') {
-      const adminCount = store.users.filter((u) => u.role === 'admin').length;
-      if (adminCount <= 1 && !getEnvAdminPasscode()) {
+      if (db.countAdmins() <= 1 && !getEnvAdminPasscode()) {
         res.status(400).json({ error: 'حداقل یک حساب مدیر ارشد باید در سامانه باقی بماند.' });
         return;
       }
     }
-    store.users = store.users.filter((u) => u.id !== targetId);
-    writeStore(store);
-
-    // Revoke active sessions of deleted user
-    for (const [k, s] of sessions.entries()) {
-      if (s.user.id === targetId) {
-        sessions.delete(k);
-      }
-    }
+    db.deleteUser(targetId);
     res.json({ ok: true });
   });
 
   // --- Protected Workspaces & Confidential Personnel/Results Routes ---
 
   app.get('/api/workspaces', requireAuth, (_req: AuthedRequest, res: Response) => {
-    const store = readStore();
-    res.json({ workspaces: store.workspaces });
+    res.json({ workspaces: db.getWorkspaces() });
   });
 
   app.post('/api/workspaces', requirePrivileged, (req: AuthedRequest, res: Response) => {
@@ -753,17 +585,16 @@ async function startServer() {
       res.status(400).json({ error: 'نام سازمان الزامی است.' });
       return;
     }
-    const store = readStore();
     const id = makeSafeId('ws');
-    store.workspaces.push({
+    const ownerEmail = `${req.session!.user.username || 'admin'}@internal.local`;
+    db.createWorkspace({
       id,
       org,
       examiner,
       ownerId: req.session!.user.id,
-      ownerEmail: `${req.session!.user.username || 'admin'}@internal.local`,
-      allowedEmails: [`${req.session!.user.username || 'admin'}@internal.local`],
+      ownerEmail,
+      allowedEmails: [ownerEmail],
     });
-    writeStore(store);
     res.status(201).json({ id });
   });
 
@@ -772,43 +603,31 @@ async function startServer() {
     const body = (req.body || {}) as Record<string, unknown>;
     const org = cleanStr(body.org, 120);
     const examiner = cleanStr(body.examiner, 120);
-    const store = readStore();
-    const idx = store.workspaces.findIndex((w) => w.id === wsId);
-    if (idx === -1) {
+    const existing = db.getWorkspaceById(wsId);
+    if (!existing) {
       res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
       return;
     }
-    store.workspaces[idx] = {
-      ...store.workspaces[idx],
-      org: org || store.workspaces[idx].org,
-      examiner: examiner || store.workspaces[idx].examiner,
-    };
-    writeStore(store);
+    db.updateWorkspaceMeta(wsId, org || existing.org, examiner || existing.examiner);
     res.json({ ok: true });
   });
 
   app.get('/api/workspaces/:wsId/data', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
-    const store = readStore();
 
-    const wsPeople = store.people.filter((p) => p.workspaceId === wsId);
-    const wsResults = store.results.filter((r) => r.workspaceId === wsId);
+    const wsPeople = db.getPeopleByWorkspace(wsId);
+    const wsResults = db.getResultsByWorkspace(wsId);
 
     if (user.hasResultAccess && (user.role === 'admin' || user.role === 'evaluator')) {
-      res.json({
-        people: [...wsPeople].sort((a, b) => b.created - a.created),
-        results: [...wsResults].sort((a, b) => b.date - a.date),
-      });
+      res.json({ people: wsPeople, results: wsResults });
       return;
     }
 
     // Strict privacy isolation: employees ONLY receive their own profile and own results
     const ownPeople = wsPeople.filter((p) => employeeMatchesPerson(user, p));
     const ownIds = new Set(ownPeople.map((p) => p.id));
-    const ownResults = wsResults
-      .filter((r) => ownIds.has(r.personId))
-      .sort((a, b) => b.date - a.date);
+    const ownResults = wsResults.filter((r) => ownIds.has(r.personId));
 
     res.json({ people: ownPeople, results: ownResults });
   });
@@ -816,8 +635,7 @@ async function startServer() {
   app.post('/api/workspaces/:wsId/people', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
-    const store = readStore();
-    const ws = store.workspaces.find((w) => w.id === wsId);
+    const ws = db.getWorkspaceById(wsId);
     if (!ws) {
       res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
       return;
@@ -833,9 +651,8 @@ async function startServer() {
 
     // Employees may only create their own single profile
     if (!user.hasResultAccess) {
-      const existingOwn = store.people.find(
-        (p) => p.workspaceId === wsId && employeeMatchesPerson(user, p)
-      );
+      const wsPeople = db.getPeopleByWorkspace(wsId);
+      const existingOwn = wsPeople.find((p) => employeeMatchesPerson(user, p));
       if (existingOwn) {
         res.json({ id: existingOwn.id });
         return;
@@ -863,94 +680,72 @@ async function startServer() {
       createdByUid: user.id,
       createdByEmail: `${user.username || user.personnelId}@internal.local`,
     };
-    store.people.push(person);
-    writeStore(store);
+    db.createPerson(person);
     res.status(201).json({ id });
   });
 
-  app.post('/api/workspaces/:wsId/people/batch', requirePrivileged, (req: AuthedRequest, res: Response) => {
-    const wsId = cleanStr(req.params.wsId, 128);
-    const store = readStore();
-    const ws = store.workspaces.find((w) => w.id === wsId);
-    if (!ws) {
-      res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
-      return;
+  app.post(
+    '/api/workspaces/:wsId/people/batch',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const ws = db.getWorkspaceById(wsId);
+      if (!ws) {
+        res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
+        return;
+      }
+      const items = Array.isArray((req.body as { items?: unknown[] })?.items)
+        ? (req.body as { items: unknown[] }).items
+        : [];
+      const added = db.batchCreatePeople(
+        ws,
+        items,
+        req.session!.user.id,
+        `${req.session!.user.username || 'admin'}@internal.local`
+      );
+      res.json({ added });
     }
-    const items = Array.isArray((req.body as { items?: unknown[] })?.items)
-      ? ((req.body as { items: unknown[] }).items)
-      : [];
-    const existingCodes = new Set(
-      store.people.filter((p) => p.workspaceId === wsId && p.code).map((p) => p.code.trim())
-    );
-    let added = 0;
-    const baseTs = Date.now();
-    for (let i = 0; i < items.length && i < 2000; i++) {
-      const it = (items[i] || {}) as Record<string, unknown>;
-      const name = cleanStr(it.name, 120);
-      if (!name) continue;
-      const code = cleanStr(it.code, 40);
-      if (code && existingCodes.has(code)) continue;
-      if (code) existingCodes.add(code);
-      store.people.push({
-        id: `${makeSafeId('p')}_${i}`,
-        workspaceId: wsId,
-        ownerId: ws.ownerId,
-        allowedEmails: ws.allowedEmails,
-        name,
-        code,
-        kind: it.kind === 'candidate' ? 'candidate' : 'employee',
-        dept: cleanStr(it.dept, 100),
-        job: cleanStr(it.job, 100),
-        age: cleanStr(it.age, 10),
-        consent: true,
-        created: baseTs - i,
-        createdByUid: req.session!.user.id,
-        createdByEmail: `${req.session!.user.username || 'admin'}@internal.local`,
+  );
+
+  app.put(
+    '/api/workspaces/:wsId/people/:personId',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const personId = cleanStr(req.params.personId, 128);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const existing = db.getPersonById(wsId, personId);
+      if (!existing) {
+        res.status(404).json({ error: 'پرونده یافت نشد.' });
+        return;
+      }
+      db.updatePerson(wsId, personId, {
+        name: cleanStr(body.name, 120) || existing.name,
+        code: cleanStr(body.code, 40),
+        kind: body.kind === 'employee' ? 'employee' : 'candidate',
+        dept: cleanStr(body.dept, 100),
+        job: cleanStr(body.job, 100),
+        age: cleanStr(body.age, 10),
       });
-      added++;
+      res.json({ ok: true });
     }
-    if (added > 0) writeStore(store);
-    res.json({ added });
-  });
+  );
 
-  app.put('/api/workspaces/:wsId/people/:personId', requirePrivileged, (req: AuthedRequest, res: Response) => {
-    const wsId = cleanStr(req.params.wsId, 128);
-    const personId = cleanStr(req.params.personId, 128);
-    const body = (req.body || {}) as Record<string, unknown>;
-    const store = readStore();
-    const idx = store.people.findIndex((p) => p.workspaceId === wsId && p.id === personId);
-    if (idx === -1) {
-      res.status(404).json({ error: 'پرونده یافت نشد.' });
-      return;
+  app.delete(
+    '/api/workspaces/:wsId/people/:personId',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const personId = cleanStr(req.params.personId, 128);
+      db.deletePerson(wsId, personId);
+      res.json({ ok: true });
     }
-    store.people[idx] = {
-      ...store.people[idx],
-      name: cleanStr(body.name, 120) || store.people[idx].name,
-      code: cleanStr(body.code, 40),
-      kind: body.kind === 'employee' ? 'employee' : 'candidate',
-      dept: cleanStr(body.dept, 100),
-      job: cleanStr(body.job, 100),
-      age: cleanStr(body.age, 10),
-    };
-    writeStore(store);
-    res.json({ ok: true });
-  });
-
-  app.delete('/api/workspaces/:wsId/people/:personId', requirePrivileged, (req: AuthedRequest, res: Response) => {
-    const wsId = cleanStr(req.params.wsId, 128);
-    const personId = cleanStr(req.params.personId, 128);
-    const store = readStore();
-    store.people = store.people.filter((p) => !(p.workspaceId === wsId && p.id === personId));
-    store.results = store.results.filter((r) => !(r.workspaceId === wsId && r.personId === personId));
-    writeStore(store);
-    res.json({ ok: true });
-  });
+  );
 
   app.post('/api/workspaces/:wsId/results', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
-    const store = readStore();
-    const ws = store.workspaces.find((w) => w.id === wsId);
+    const ws = db.getWorkspaceById(wsId);
     if (!ws) {
       res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
       return;
@@ -963,7 +758,7 @@ async function startServer() {
       return;
     }
 
-    const person = store.people.find((p) => p.workspaceId === wsId && p.id === personId);
+    const person = db.getPersonById(wsId, personId);
     if (!person) {
       res.status(404).json({ error: 'پرونده فرد یافت نشد.' });
       return;
@@ -982,7 +777,7 @@ async function startServer() {
     }
 
     const id = makeSafeId('r');
-    store.results.push({
+    db.createResult({
       id,
       workspaceId: wsId,
       personId,
@@ -1002,130 +797,62 @@ async function startServer() {
       dims,
       flags,
     });
-    writeStore(store);
     res.status(201).json({ id });
   });
 
-  app.delete('/api/workspaces/:wsId/results/:resultId', requirePrivileged, (req: AuthedRequest, res: Response) => {
-    const wsId = cleanStr(req.params.wsId, 128);
-    const resultId = cleanStr(req.params.resultId, 128);
-    const store = readStore();
-    store.results = store.results.filter((r) => !(r.workspaceId === wsId && r.id === resultId));
-    writeStore(store);
-    res.json({ ok: true });
-  });
+  app.delete(
+    '/api/workspaces/:wsId/results/:resultId',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const resultId = cleanStr(req.params.resultId, 128);
+      db.deleteResult(wsId, resultId);
+      res.json({ ok: true });
+    }
+  );
 
   app.post('/api/workspaces/:wsId/wipe', requirePrivileged, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
-    const store = readStore();
-    store.people = store.people.filter((p) => p.workspaceId !== wsId);
-    store.results = store.results.filter((r) => r.workspaceId !== wsId);
-    writeStore(store);
+    db.wipeWorkspace(wsId);
     res.json({ ok: true });
   });
 
-  app.post('/api/workspaces/:wsId/import', requirePrivileged, (req: AuthedRequest, res: Response) => {
-    const wsId = cleanStr(req.params.wsId, 128);
-    const store = readStore();
-    const wsIdx = store.workspaces.findIndex((w) => w.id === wsId);
-    if (wsIdx === -1) {
-      res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
-      return;
-    }
-    const ws = store.workspaces[wsIdx];
-    const body = (req.body || {}) as {
-      mode?: 'merge' | 'replace';
-      computerLabel?: string;
-      backup?: { org?: string; examiner?: string; people?: Array<Record<string, unknown>> };
-    };
-    const mode = body.mode === 'replace' ? 'replace' : 'merge';
-    const backup = body.backup;
-    if (!backup || !Array.isArray(backup.people)) {
-      res.status(400).json({ error: 'فایل پشتیبان معتبر نیست.' });
-      return;
-    }
-
-    if (mode === 'replace') {
-      store.people = store.people.filter((p) => p.workspaceId !== wsId);
-      store.results = store.results.filter((r) => r.workspaceId !== wsId);
-      if (backup.org !== undefined || backup.examiner !== undefined) {
-        store.workspaces[wsIdx] = {
-          ...ws,
-          org: cleanStr(backup.org, 120) || ws.org,
-          examiner: cleanStr(backup.examiner, 120) || ws.examiner,
-        };
+  app.post(
+    '/api/workspaces/:wsId/import',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const ws = db.getWorkspaceById(wsId);
+      if (!ws) {
+        res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
+        return;
       }
-    }
-
-    const existingIds = new Set(
-      store.people.filter((p) => p.workspaceId === wsId).map((p) => p.id)
-    );
-    let importedPeople = 0;
-    let importedResults = 0;
-
-    for (const rawP of backup.people) {
-      if (!rawP || !rawP.name) continue;
-      const rawId = cleanStr(rawP.id, 128);
-      const pid = rawId && !existingIds.has(rawId) ? rawId : makeSafeId('p');
-      if (existingIds.has(pid)) continue;
-      existingIds.add(pid);
-
-      store.people.push({
-        id: pid,
-        workspaceId: wsId,
-        ownerId: ws.ownerId,
-        allowedEmails: ws.allowedEmails,
-        name: cleanStr(rawP.name, 120),
-        code: cleanStr(rawP.code, 40),
-        kind: rawP.kind === 'employee' ? 'employee' : 'candidate',
-        dept: cleanStr(rawP.dept, 100),
-        job: cleanStr(rawP.job, 100),
-        age: cleanStr(rawP.age, 10),
-        consent: true,
-        created: Number(rawP.created || Date.now()),
-        createdByUid: req.session!.user.id,
-        createdByEmail: `${req.session!.user.username || 'admin'}@internal.local`,
-      });
-      importedPeople++;
-
-      const rawResults = Array.isArray(rawP.results) ? rawP.results : [];
-      for (const rawR of rawResults as Array<Record<string, unknown>>) {
-        const testId = cleanStr(rawR?.testId, 32);
-        if (!VALID_TEST_IDS.has(testId) || !Array.isArray(rawR.dims) || rawR.dims.length === 0) {
-          continue;
-        }
-        store.results.push({
-          id: cleanStr(rawR.id, 128) || makeSafeId('r'),
-          workspaceId: wsId,
-          personId: pid,
-          ownerId: ws.ownerId,
-          allowedEmails: ws.allowedEmails,
-          testId,
-          date: Number(rawR.date || Date.now()),
-          computerLabel: cleanStr(body.computerLabel, 80) || 'بازیابی پشتیبان',
-          recordedByUid: req.session!.user.id,
-          recordedByEmail: `${req.session!.user.username || 'admin'}@internal.local`,
-          examiner: ws.examiner,
-          answers: Array.isArray(rawR.answers)
-            ? rawR.answers.map(Number)
-            : Array.isArray(rawR.data)
-              ? rawR.data.map(Number)
-              : undefined,
-          taskMetrics:
-            rawR.taskMetrics && typeof rawR.taskMetrics === 'object' && !Array.isArray(rawR.taskMetrics)
-              ? (rawR.taskMetrics as Record<string, unknown>)
-              : !Array.isArray(rawR.data) && rawR.data && typeof rawR.data === 'object'
-                ? (rawR.data as Record<string, unknown>)
-                : undefined,
-          dims: rawR.dims,
-          flags: Array.isArray(rawR.flags) ? rawR.flags : [],
-        });
-        importedResults++;
+      const body = (req.body || {}) as {
+        mode?: 'merge' | 'replace';
+        computerLabel?: string;
+        backup?: { org?: string; examiner?: string; people?: Array<Record<string, unknown>> };
+      };
+      const mode = body.mode === 'replace' ? 'replace' : 'merge';
+      const backup = body.backup;
+      if (!backup || !Array.isArray(backup.people)) {
+        res.status(400).json({ error: 'فایل پشتیبان معتبر نیست.' });
+        return;
       }
-    }
 
-    writeStore(store);
-    res.json({ importedPeople, importedResults });
+      const result = db.importBackup(
+        ws,
+        mode,
+        { org: backup.org, examiner: backup.examiner, people: backup.people },
+        body.computerLabel || 'بازیابی پشتیبان',
+        req.session!.user.id,
+        `${req.session!.user.username || 'admin'}@internal.local`
+      );
+      res.json(result);
+    }
+  );
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'مسیر API یافت نشد.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1143,9 +870,25 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ravansanj Sanati internal server listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, HOST, () => {
+    console.log(
+      `Ravansanj Sanati server listening on http://${HOST}:${PORT} (SQLite WAL: ${db.dbPath})`
+    );
   });
+
+  const shutdown = () => {
+    server.close(() => {
+      db.close();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      db.close();
+      process.exit(0);
+    }, 5000).unref();
+  };
+
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 void startServer();
