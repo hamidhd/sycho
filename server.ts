@@ -22,10 +22,18 @@ const pkg = JSON.parse(
   fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')
 ) as { version: string };
 
+function normalizeBasePath(raw?: string): string {
+  const trimmed = (raw || '').trim().replace(/\/+$/, '');
+  if (!trimmed || trimmed === '/') return '';
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
 const PORT = Number(process.env.PORT || 3000);
 const HOST = (process.env.HOST || '0.0.0.0').trim() || '0.0.0.0';
+const BASE_PATH = normalizeBasePath(process.env.BASE_PATH);
 const DATA_DIR = path.resolve(__dirname, process.env.DATA_DIR || '.data');
-const DB_PATH = process.env.DB_PATH ? path.resolve(__dirname, process.env.DB_PATH) : undefined;
+const EXPLICIT_DB_PATH = process.env.DB_PATH || process.env.SHARED_DB_PATH || '';
+const DB_PATH = EXPLICIT_DB_PATH ? path.resolve(__dirname, EXPLICIT_DB_PATH) : undefined;
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const MAX_SESSIONS = 1000;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -218,31 +226,16 @@ function employeeMatchesPerson(user: SessionUser, person: StoredPerson): boolean
   );
   if (person.createdByUid === user.id) return true;
   if (person.code && userCodes.has(person.code.trim())) return true;
+  if (person.nationalCode && userCodes.has(person.nationalCode.trim())) return true;
   return false;
 }
 
-async function startServer() {
-  // Support CLI backup invocation: `node server.ts --backup [outputPath]`
-  const backupFlagIdx = process.argv.indexOf('--backup');
-  if (backupFlagIdx !== -1) {
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const outArg = process.argv[backupFlagIdx + 1];
-    const destPath = outArg
-      ? path.resolve(outArg)
-      : path.join(DATA_DIR, 'backups', `ravansanj-${stamp}.db`);
-    db.backupTo(destPath);
-    db.close();
-    console.log(`SQLite backup written to: ${destPath}`);
-    return;
-  }
+function buildApiRouter(): express.Router {
+  const router = express.Router();
 
-  const app = express();
-  app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  router.use(express.json({ limit: '1mb' }));
 
-  app.use('/api', express.json({ limit: '1mb' }));
-
-  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  router.use((req: Request, res: Response, next: NextFunction) => {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     if (origin && isAllowedOrigin(origin, req)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -258,18 +251,19 @@ async function startServer() {
     next();
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
+  router.get('/health', (_req: Request, res: Response) => {
     const stats = db.getHealthStats();
     res.json({
       ok: true,
       service: 'ravansanj-sanati-internal-backend',
       version: pkg.version,
+      basePath: BASE_PATH || '/',
       timestamp: Date.now(),
       ...stats,
     });
   });
 
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
+  router.get('/auth/status', (_req: Request, res: Response) => {
     const envConfigured = Boolean(getEnvAdminPasscode());
     const hasStoredAdmin = db.hasAdminUser();
     res.json({
@@ -277,11 +271,12 @@ async function startServer() {
       adminClaimed: envConfigured || hasStoredAdmin,
       envAdminConfigured: envConfigured,
       version: pkg.version,
+      basePath: BASE_PATH || '/',
       database: 'sqlite-wal',
     });
   });
 
-  app.post('/api/auth/bootstrap-admin', (req: Request, res: Response) => {
+  router.post('/auth/bootstrap-admin', (req: Request, res: Response) => {
     const envPass = getEnvAdminPasscode();
     const hasStoredAdmin = db.hasAdminUser();
 
@@ -334,7 +329,7 @@ async function startServer() {
     res.status(201).json({ token, user: sessionUser });
   });
 
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  router.post('/auth/login', (req: Request, res: Response) => {
     const ip = getClientIp(req);
     if (isRateLimited(ip)) {
       res.status(429).json({
@@ -405,7 +400,7 @@ async function startServer() {
     res.json({ token, user: sessionUser });
   });
 
-  app.post('/api/auth/personnel-login', (req: Request, res: Response) => {
+  router.post('/auth/personnel-login', (req: Request, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const identifier = cleanStr(body.identifier, 64);
 
@@ -433,12 +428,14 @@ async function startServer() {
 
     const sessionUser: SessionUser = {
       id: `emp_${sha256Hex(identifier).slice(0, 16)}`,
-      personnelId: matchedPerson ? matchedPerson.code : identifier,
+      personnelId: matchedPerson ? matchedPerson.code || identifier : identifier,
       name: matchedPerson ? matchedPerson.name : 'پرسنل گرامی',
-      nationalCode: /^\d{10}$/.test(identifier) ? identifier : '0000000000',
-      mobile: '',
+      nationalCode:
+        matchedPerson?.nationalCode ||
+        (/^\d{10}$/.test(identifier) ? identifier : '0000000000'),
+      mobile: matchedPerson?.mobile || '',
       dept: matchedPerson?.dept || 'عمومی',
-      hireDate: '',
+      hireDate: matchedPerson?.hireDate || '',
       role: 'employee',
       hasResultAccess: false,
     };
@@ -447,7 +444,7 @@ async function startServer() {
     res.json({ token, user: sessionUser });
   });
 
-  app.post('/api/auth/logout', (req: Request, res: Response) => {
+  router.post('/auth/logout', (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (token) {
       db.deleteSession(sha256Hex(token));
@@ -455,11 +452,11 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.get('/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
     res.json({ user: req.session!.user });
   });
 
-  app.post('/api/auth/change-password', requirePrivileged, (req: AuthedRequest, res: Response) => {
+  router.post('/auth/change-password', requirePrivileged, (req: AuthedRequest, res: Response) => {
     const user = req.session!.user;
     if (user.isEnvAdmin || user.id === 'env_admin') {
       res.status(400).json({
@@ -489,7 +486,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/auth/users', requireAdminOnly, (_req: AuthedRequest, res: Response) => {
+  router.get('/auth/users', requireAdminOnly, (_req: AuthedRequest, res: Response) => {
     const safeUsers = db.getAllUsers().map((u) => ({
       id: u.id,
       username: u.username,
@@ -501,7 +498,7 @@ async function startServer() {
     res.json({ users: safeUsers });
   });
 
-  app.post('/api/auth/users', requireAdminOnly, (req: AuthedRequest, res: Response) => {
+  router.post('/auth/users', requireAdminOnly, (req: AuthedRequest, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const username = cleanStr(body.username, 64);
     const name = cleanStr(body.name, 120);
@@ -550,7 +547,7 @@ async function startServer() {
     });
   });
 
-  app.delete('/api/auth/users/:userId', requireAdminOnly, (req: AuthedRequest, res: Response) => {
+  router.delete('/auth/users/:userId', requireAdminOnly, (req: AuthedRequest, res: Response) => {
     const targetId = cleanStr(req.params.userId, 128);
     if (targetId === req.session!.user.id) {
       res.status(400).json({ error: 'امکان حذف حساب کاربری فعال خودتان وجود ندارد.' });
@@ -571,13 +568,75 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // --- Shared Work Units Routes (interoperable across sycho, E.Form, and fire) ---
+
+  router.get('/work-units', requireAuth, (req: AuthedRequest, res: Response) => {
+    const wsId = cleanStr(req.query.workspaceId, 128) || 'ws_internal_default';
+    res.json({ workUnits: db.getWorkUnits(wsId) });
+  });
+
+  router.get('/workspaces/:wsId/work-units', requireAuth, (req: AuthedRequest, res: Response) => {
+    const wsId = cleanStr(req.params.wsId, 128);
+    res.json({ workUnits: db.getWorkUnits(wsId) });
+  });
+
+  router.post(
+    '/workspaces/:wsId/work-units',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const ws = db.getWorkspaceById(wsId);
+      if (!ws) {
+        res.status(404).json({ error: 'پایگاه داده یافت نشد.' });
+        return;
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const name = cleanStr(body.name, 100);
+      if (!name) {
+        res.status(400).json({ error: 'نام واحد کاری الزامی است.' });
+        return;
+      }
+      const riskRaw = cleanStr(body.riskLevel, 16);
+      const riskLevel =
+        riskRaw === 'low' || riskRaw === 'high' ? riskRaw : 'medium';
+      const unit = db.upsertWorkUnit({
+        workspaceId: wsId,
+        code: cleanStr(body.code, 40),
+        name,
+        categoryId: cleanStr(body.categoryId, 40) || 'office',
+        workSetting: cleanStr(body.workSetting, 40) || 'desk',
+        workSettingLabel: cleanStr(body.workSettingLabel, 120) || 'سفارشی',
+        description: cleanStr(body.description, 400),
+        riskLevel,
+        isCustom: body.isCustom !== false,
+        sourceApp: cleanStr(body.sourceApp, 32) || 'sycho',
+        metadata:
+          body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? (body.metadata as Record<string, unknown>)
+            : {},
+      });
+      res.status(201).json({ workUnit: unit });
+    }
+  );
+
+  router.delete(
+    '/workspaces/:wsId/work-units/:unitId',
+    requirePrivileged,
+    (req: AuthedRequest, res: Response) => {
+      const wsId = cleanStr(req.params.wsId, 128);
+      const unitId = cleanStr(req.params.unitId, 128);
+      db.deleteWorkUnit(wsId, unitId);
+      res.json({ ok: true });
+    }
+  );
+
   // --- Protected Workspaces & Confidential Personnel/Results Routes ---
 
-  app.get('/api/workspaces', requireAuth, (_req: AuthedRequest, res: Response) => {
+  router.get('/workspaces', requireAuth, (_req: AuthedRequest, res: Response) => {
     res.json({ workspaces: db.getWorkspaces() });
   });
 
-  app.post('/api/workspaces', requirePrivileged, (req: AuthedRequest, res: Response) => {
+  router.post('/workspaces', requirePrivileged, (req: AuthedRequest, res: Response) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const org = cleanStr(body.org, 120);
     const examiner = cleanStr(body.examiner, 120) || req.session!.user.name;
@@ -598,7 +657,7 @@ async function startServer() {
     res.status(201).json({ id });
   });
 
-  app.put('/api/workspaces/:wsId/meta', requirePrivileged, (req: AuthedRequest, res: Response) => {
+  router.put('/workspaces/:wsId/meta', requirePrivileged, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const body = (req.body || {}) as Record<string, unknown>;
     const org = cleanStr(body.org, 120);
@@ -612,7 +671,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/workspaces/:wsId/data', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.get('/workspaces/:wsId/data', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
 
@@ -632,7 +691,7 @@ async function startServer() {
     res.json({ people: ownPeople, results: ownResults });
   });
 
-  app.post('/api/workspaces/:wsId/people', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/workspaces/:wsId/people', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
     const ws = db.getWorkspaceById(wsId);
@@ -671,11 +730,15 @@ async function startServer() {
       allowedEmails: ws.allowedEmails,
       name,
       code,
+      nationalCode: cleanStr(body.nationalCode, 20),
       kind: user.hasResultAccess && body.kind === 'candidate' ? 'candidate' : 'employee',
       dept: cleanStr(body.dept, 100),
       job: cleanStr(body.job, 100),
+      mobile: cleanStr(body.mobile, 30),
       age: cleanStr(body.age, 10),
+      hireDate: cleanStr(body.hireDate, 30),
       consent: Boolean(body.consent ?? true),
+      sourceApp: cleanStr(body.sourceApp, 32) || 'sycho',
       created: Date.now(),
       createdByUid: user.id,
       createdByEmail: `${user.username || user.personnelId}@internal.local`,
@@ -684,8 +747,8 @@ async function startServer() {
     res.status(201).json({ id });
   });
 
-  app.post(
-    '/api/workspaces/:wsId/people/batch',
+  router.post(
+    '/workspaces/:wsId/people/batch',
     requirePrivileged,
     (req: AuthedRequest, res: Response) => {
       const wsId = cleanStr(req.params.wsId, 128);
@@ -707,8 +770,8 @@ async function startServer() {
     }
   );
 
-  app.put(
-    '/api/workspaces/:wsId/people/:personId',
+  router.put(
+    '/workspaces/:wsId/people/:personId',
     requirePrivileged,
     (req: AuthedRequest, res: Response) => {
       const wsId = cleanStr(req.params.wsId, 128);
@@ -726,13 +789,16 @@ async function startServer() {
         dept: cleanStr(body.dept, 100),
         job: cleanStr(body.job, 100),
         age: cleanStr(body.age, 10),
+        nationalCode: body.nationalCode !== undefined ? cleanStr(body.nationalCode, 20) : undefined,
+        mobile: body.mobile !== undefined ? cleanStr(body.mobile, 30) : undefined,
+        hireDate: body.hireDate !== undefined ? cleanStr(body.hireDate, 30) : undefined,
       });
       res.json({ ok: true });
     }
   );
 
-  app.delete(
-    '/api/workspaces/:wsId/people/:personId',
+  router.delete(
+    '/workspaces/:wsId/people/:personId',
     requirePrivileged,
     (req: AuthedRequest, res: Response) => {
       const wsId = cleanStr(req.params.wsId, 128);
@@ -742,7 +808,7 @@ async function startServer() {
     }
   );
 
-  app.post('/api/workspaces/:wsId/results', requireAuth, (req: AuthedRequest, res: Response) => {
+  router.post('/workspaces/:wsId/results', requireAuth, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     const user = req.session!.user;
     const ws = db.getWorkspaceById(wsId);
@@ -800,8 +866,8 @@ async function startServer() {
     res.status(201).json({ id });
   });
 
-  app.delete(
-    '/api/workspaces/:wsId/results/:resultId',
+  router.delete(
+    '/workspaces/:wsId/results/:resultId',
     requirePrivileged,
     (req: AuthedRequest, res: Response) => {
       const wsId = cleanStr(req.params.wsId, 128);
@@ -811,14 +877,14 @@ async function startServer() {
     }
   );
 
-  app.post('/api/workspaces/:wsId/wipe', requirePrivileged, (req: AuthedRequest, res: Response) => {
+  router.post('/workspaces/:wsId/wipe', requirePrivileged, (req: AuthedRequest, res: Response) => {
     const wsId = cleanStr(req.params.wsId, 128);
     db.wipeWorkspace(wsId);
     res.json({ ok: true });
   });
 
-  app.post(
-    '/api/workspaces/:wsId/import',
+  router.post(
+    '/workspaces/:wsId/import',
     requirePrivileged,
     (req: AuthedRequest, res: Response) => {
       const wsId = cleanStr(req.params.wsId, 128);
@@ -851,9 +917,40 @@ async function startServer() {
     }
   );
 
-  app.use('/api', (_req: Request, res: Response) => {
+  router.use((_req: Request, res: Response) => {
     res.status(404).json({ error: 'مسیر API یافت نشد.' });
   });
+
+  return router;
+}
+
+async function startServer() {
+  // Support CLI backup invocation: `node server.ts --backup [outputPath]`
+  const backupFlagIdx = process.argv.indexOf('--backup');
+  if (backupFlagIdx !== -1) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const outArg = process.argv[backupFlagIdx + 1];
+    const destPath = outArg
+      ? path.resolve(outArg)
+      : path.join(DATA_DIR, 'backups', `ravansanj-${stamp}.db`);
+    db.backupTo(destPath);
+    db.close();
+    console.log(`SQLite backup written to: ${destPath}`);
+    return;
+  }
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  const apiRouter = buildApiRouter();
+
+  // Mount API on BASE_PATH (e.g. /sycho/api) AND root /api so IIS Reverse Proxy works
+  // whether URL Rewrite preserves or strips the sub-path prefix.
+  if (BASE_PATH) {
+    app.use(`${BASE_PATH}/api`, apiRouter);
+  }
+  app.use('/api', apiRouter);
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -864,15 +961,51 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    const distIndex = path.join(distDir, 'index.html');
+    if (!fs.existsSync(distIndex)) {
+      console.warn(
+        `[WARN] Production bundle not found at ${distIndex}. Run "npm run build" before starting in production.`
+      );
+    }
+
+    const staticHandler = express.static(distDir, {
+      index: 'index.html',
+      maxAge: '1d',
+      setHeaders: (res, filePath) => {
+        if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        }
+      },
     });
+
+    if (BASE_PATH) {
+      app.use(BASE_PATH, staticHandler);
+    }
+    app.use('/', staticHandler);
+
+    const spaFallback = (req: Request, res: Response, next: NextFunction) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        next();
+        return;
+      }
+      if (!fs.existsSync(distIndex)) {
+        res.status(503).send('Application bundle is not built. Run npm run build first.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(distIndex);
+    };
+
+    if (BASE_PATH) {
+      app.get(`${BASE_PATH}/*`, spaFallback);
+      app.get(BASE_PATH, spaFallback);
+    }
+    app.get('*', spaFallback);
   }
 
   const server = app.listen(PORT, HOST, () => {
     console.log(
-      `Ravansanj Sanati server listening on http://${HOST}:${PORT} (SQLite WAL: ${db.dbPath})`
+      `Ravansanj Sanati server listening on http://${HOST}:${PORT}${BASE_PATH || '/'} (SQLite WAL: ${db.dbPath})`
     );
   });
 

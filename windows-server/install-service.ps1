@@ -1,7 +1,9 @@
 #Requires -RunAsAdministrator
 param(
   [int]$Port = 3000,
+  [string]$BasePath = "",
   [string]$DataDir = "",
+  [string]$SharedDbPath = "",
   [string]$TaskName = "RavansanjSanatiServer"
 )
 
@@ -23,13 +25,17 @@ if ($nodeMajor -lt 22) {
 }
 Write-Host "[OK] Node.js v$nodeVerRaw detected." -ForegroundColor Green
 
-# 2. Install & Build frontend
+# 2. Install & Build frontend (pass BASE_PATH if hosting under an IIS sub-path like /sycho)
 if (-not (Test-Path (Join-Path $ProjectRoot "node_modules"))) {
   Write-Host "Installing npm dependencies..."
   & npm install
   if ($LASTEXITCODE -ne 0) { throw "npm install failed." }
 }
 
+if ($BasePath -ne "") {
+  $env:BASE_PATH = $BasePath
+  $env:VITE_BASE_PATH = $BasePath
+}
 Write-Host "Building production frontend (dist/)..."
 & npm run build
 if ($LASTEXITCODE -ne 0) { throw "npm run build failed." }
@@ -43,8 +49,11 @@ if (-not (Test-Path $envPath)) {
   @(
     "PORT=$Port"
     "HOST=0.0.0.0"
+    "BASE_PATH=$BasePath"
+    "VITE_BASE_PATH=$BasePath"
     "NODE_ENV=production"
     "DATA_DIR=$DataDir"
+    "SHARED_DB_PATH=$SharedDbPath"
     "ADMIN_USERNAME=admin"
     "ADMIN_PASSCODE="
     "ALLOWED_ORIGINS="

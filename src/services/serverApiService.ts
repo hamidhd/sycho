@@ -10,7 +10,7 @@ import type {
   TestResult,
   Workspace,
 } from '../types/psychometrics';
-import { normalizeBackendUrl } from '../utils/tauriBridge';
+import { getAppBasePath, normalizeBackendUrl } from '../utils/tauriBridge';
 
 export interface ServerAuthStatus {
   ok: boolean;
@@ -26,7 +26,8 @@ export interface ServerClientContext {
 
 function buildUrl(baseUrl: string, path: string): string {
   const clean = normalizeBackendUrl(baseUrl);
-  return `${clean}${path}`;
+  if (clean) return `${clean}${path}`;
+  return `${getAppBasePath()}${path}`;
 }
 
 async function apiRequest<T>(

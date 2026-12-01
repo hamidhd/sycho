@@ -29,6 +29,18 @@ export function isDesktopTauriRuntime(): boolean {
   return isTauriRuntime() && !isAndroidRuntime();
 }
 
+export function getAppBasePath(): string {
+  const defined =
+    typeof __APP_BASE_PATH__ === 'string' ? __APP_BASE_PATH__ : '';
+  const viteBase =
+    typeof import.meta !== 'undefined' && typeof import.meta.env?.BASE_URL === 'string'
+      ? import.meta.env.BASE_URL
+      : '';
+  const raw = (defined || viteBase).trim().replace(/\/+$/, '');
+  if (!raw || raw === '/') return '';
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
+
 export function normalizeBackendUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
@@ -57,7 +69,7 @@ export function getConfiguredBackendUrl(): string {
   if (typeof window !== 'undefined' && !isTauriRuntime()) {
     const origin = window.location.origin;
     if (/^https?:\/\//i.test(origin)) {
-      return origin;
+      return `${origin}${getAppBasePath()}`;
     }
   }
 
